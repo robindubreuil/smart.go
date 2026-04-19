@@ -116,14 +116,209 @@ func (d *ScsiDevice) SerialNumber() (string, error) {
 		return "", err
 	}
 
-	// buf[1] is the VPD Page Code; 0x80 is the Unit Serial Number page.
-	// Verify the device returned the page we requested.
 	if buf[1] != 0x80 {
 		return "", fmt.Errorf("invalid INQUIRY return page: %0x", buf[1])
 	}
 	length := buf[3]
 
 	return string(buf[4 : 4+length]), nil
+}
+
+func (d *ScsiDevice) ReadHealth() (*ScsiHealth, error) {
+	health := &ScsiHealth{
+		StatusString: "UNKNOWN",
+	}
+
+	inq, err := d.Inquiry()
+	if err == nil {
+		_ = inq
+	}
+
+	serial, _ := d.SerialNumber()
+	_ = serial
+
+	temperature, tempErr := scsiReadTemperature(d.fd)
+	if tempErr == nil {
+		health.Temperature = temperature
+	}
+
+	powerOn, powerErr := scsiReadPowerOnHours(d.fd)
+	if powerErr == nil {
+		health.PowerOnHours = powerOn
+	}
+
+	defects, defectsErr := scsiReadDefects(d.fd)
+	if defectsErr == nil {
+		health.Defects = defects
+	}
+
+	ieStatus, ieErr := scsiReadIEStatus(d.fd)
+	if ieErr == nil {
+		if ieStatus == 0 {
+			health.IsFailing = false
+			health.StatusString = "PASSED"
+		} else {
+			health.IsFailing = true
+			health.StatusString = "FAILED"
+		}
+	}
+
+	if tempErr != nil && powerErr != nil && defectsErr != nil && ieErr != nil {
+		return nil, fmt.Errorf("no SMART data available: temp=%v, power=%v, defects=%v, ie=%v", tempErr, powerErr, defectsErr, ieErr)
+	}
+
+	return health, nil
+}
+
+func scsiModeSense(fd int, page uint8, subPage uint8) ([]byte, error) {
+	respBuf := make([]byte, 256)
+	cdb := cdb10{_SCSI_MODE_SENSE_6, 0x00, page, subPage, 0, 0}
+	binary.BigEndian.PutUint16(cdb[7:9], uint16(len(respBuf)))
+
+	if err := scsiSendCdb(fd, cdb[:], respBuf); err != nil {
+		return nil, err
+	}
+
+	dataLen := int(binary.BigEndian.Uint16(respBuf[0:2])) + 2
+	if dataLen > len(respBuf) {
+		dataLen = len(respBuf)
+	}
+
+	return respBuf[:dataLen], nil
+}
+
+func scsiLogSense(fd int, page uint8, subPage uint16) ([]byte, error) {
+	respBuf := make([]byte, 4096)
+	cdb := cdb10{_SCSI_LOG_SENSE, 0x01, page}
+	if subPage > 0 {
+		cdb[3] = byte(subPage >> 8)
+		cdb[4] = byte(subPage)
+	}
+	binary.BigEndian.PutUint16(cdb[7:9], uint16(len(respBuf)))
+
+	if err := scsiSendCdb(fd, cdb[:], respBuf); err != nil {
+		return nil, err
+	}
+
+	dataLen := int(binary.BigEndian.Uint16(respBuf[2:4])) + 4
+	if dataLen > len(respBuf) {
+		dataLen = len(respBuf)
+	}
+
+	return respBuf[:dataLen], nil
+}
+
+func scsiReadTemperature(fd int) (int, error) {
+	data, err := scsiModeSense(fd, 0x0D, 0x00)
+	if err != nil {
+		return 0, fmt.Errorf("MODE SENSE IE page: %w", err)
+	}
+
+	if len(data) < 8 {
+		return 0, fmt.Errorf("MODE SENSE response too short")
+	}
+
+	hdrLen := int(data[0]) + 1
+	if hdrLen < 4 {
+		hdrLen = 4
+	}
+
+	offset := hdrLen
+	for offset+2 <= len(data) {
+		pageCode := data[offset] & 0x3F
+		pageLen := int(data[offset+1]) + 2
+
+		if pageCode == 0x0D && offset+pageLen >= offset+8 {
+			tempByte := data[offset+6]
+			if tempByte == 0xFF {
+				return 0, fmt.Errorf("temperature not available")
+			}
+			return int(tempByte), nil
+		}
+		offset += pageLen
+	}
+
+	return 0, fmt.Errorf("IE page not found in MODE SENSE response")
+}
+
+func scsiReadPowerOnHours(fd int) (uint64, error) {
+	data, err := scsiLogSense(fd, 0x0E, 0x0001)
+	if err != nil {
+		return 0, fmt.Errorf("LOG SENSE accumulated power on: %w", err)
+	}
+
+	offset := 4
+	for offset+4 <= len(data) {
+		paramCode := binary.BigEndian.Uint16(data[offset : offset+2])
+		paramLen := int(data[offset+3])
+
+		if paramCode == 0x0001 && paramLen >= 4 && offset+4+paramLen <= len(data) {
+			val := binary.BigEndian.Uint32(data[offset+4 : offset+4+paramLen])
+			return uint64(val), nil
+		}
+		offset += 4 + paramLen
+	}
+
+	return 0, fmt.Errorf("power-on hours parameter not found")
+}
+
+func scsiReadDefects(fd int) (uint64, error) {
+	data, err := scsiLogSense(fd, 0x02, 0x0000)
+	if err != nil {
+		return 0, fmt.Errorf("LOG SENSE defect list: %w", err)
+	}
+
+	offset := 4
+	for offset+4 <= len(data) {
+		paramLen := int(data[offset+3])
+		paramCode := binary.BigEndian.Uint16(data[offset : offset+2])
+
+		if paramCode == 0x0000 && paramLen >= 4 && offset+4+paramLen <= len(data) {
+			val := binary.BigEndian.Uint32(data[offset+4 : offset+4+paramLen])
+			return uint64(val), nil
+		}
+		offset += 4 + paramLen
+	}
+
+	return 0, nil
+}
+
+func scsiReadIEStatus(fd int) (uint8, error) {
+	data, err := scsiModeSense(fd, 0x0D, 0x00)
+	if err != nil {
+		data, err = scsiLogSense(fd, 0x2F, 0x0000)
+		if err != nil {
+			return 0, fmt.Errorf("IE status: %w", err)
+		}
+
+		offset := 4
+		for offset+4 <= len(data) {
+			paramLen := int(data[offset+3])
+			if offset+4+paramLen <= len(data) && paramLen >= 2 {
+				return data[offset+4], nil
+			}
+			offset += 4 + paramLen
+		}
+		return 0, fmt.Errorf("IE log parameter not found")
+	}
+
+	hdrLen := int(data[0]) + 1
+	if hdrLen < 4 {
+		hdrLen = 4
+	}
+
+	offset := hdrLen
+	for offset+2 <= len(data) {
+		pageCode := data[offset] & 0x3F
+		pageLen := int(data[offset+1]) + 2
+
+		if pageCode == 0x0D && offset+pageLen >= offset+4 {
+			return data[offset+2] & 0x0F, nil
+		}
+		offset += pageLen
+	}
+
+	return 0, fmt.Errorf("IE page not found")
 }
 
 // SCSI ioctl v3 header

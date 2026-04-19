@@ -16,15 +16,14 @@ const (
 	_SG_IO = 0x2285
 
 	_SG_INFO_OK_MASK = 0x1
-	_SG_INFO_OK      = 0x0 /* no sense, host nor driver "noise" */
-	_SG_INFO_CHECK   = 0x1 /* something abnormal happened */
+	_SG_INFO_OK      = 0x0
+	_SG_INFO_CHECK   = 0x1
 
-	// Timeout in milliseconds
 	_DEFAULT_TIMEOUT = 20000
 
-	// SCSI commands used by this package
 	_SCSI_INQUIRY          = 0x12
 	_SCSI_MODE_SENSE_6     = 0x1a
+	_SCSI_LOG_SENSE        = 0x4d
 	_SCSI_READ_CAPACITY_10 = 0x25
 
 	_SG_DXFER_NONE        = -1
@@ -34,15 +33,23 @@ const (
 )
 
 type ScsiInquiry struct {
-	Peripheral   uint8 // peripheral qualifier + device type
+	Peripheral   uint8
 	Rmb          uint8
 	Version      uint8
 	Flags        uint8
 	RespLength   uint8
 	Flags2       [3]uint8
-	VendorIdent  [8]byte // if "ATA     " then it is ATA device
+	VendorIdent  [8]byte
 	ProductIdent [16]byte
 	ProductRev   [4]byte
+}
+
+type ScsiHealth struct {
+	Temperature  int
+	PowerOnHours uint64
+	Defects      uint64
+	IsFailing    bool
+	StatusString string
 }
 
 func (d *ScsiDevice) ReadGenericAttributes() (*GenericAttributes, error) {

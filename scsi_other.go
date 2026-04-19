@@ -1,4 +1,3 @@
-// go:build !linux
 //go:build !linux
 
 package smart
@@ -21,4 +20,8 @@ func (d *ScsiDevice) Inquiry() (*ScsiInquiry, error) {
 
 func (d *ScsiDevice) SerialNumber() (string, error) {
 	return "", ErrOSUnsupported
+}
+
+func (d *ScsiDevice) ReadHealth() (*ScsiHealth, error) {
+	return nil, ErrOSUnsupported
 }
